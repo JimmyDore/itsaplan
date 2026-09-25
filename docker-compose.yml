@@ -1,0 +1,168 @@
+# It's a Plan (https://github.com/croffasia/itsaplan) on Hetzner, from the published images.
+#
+# Adapted from upstream's docker-compose.yml for the shared box:
+#   - every service is prefixed itsaplan-*: on ravetycoon_default, `api` and `web` already
+#     point at RaveTycoon (new-project-hetzner gotchas #1);
+#   - no host ports: Caddy (RaveTycoon) reaches itsaplan-web:3001 and itsaplan-api:3000
+#     over ravetycoon_default; postgres and rustfs stay on the project's private network;
+#   - origins and the release are fixed here, secrets come from .env (written by the CI).
+#
+# Upgrade: bump the four ghcr.io/croffasia/itsaplan-*:<version> tags together (api,
+# worker, bot, web), read upstream's CHANGELOG and docs/breaking-changes.md, push. The api
+# dumps the database before it migrates (volume db-backups).
+name: itsaplan
+
+x-db-url: &db-url postgres://itsaplan:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@itsaplan-postgres:5432/itsaplan
+
+x-s3: &s3
+  S3_ENDPOINT: http://itsaplan-minio:9000
+  S3_BUCKET: planner-attachments
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID in .env}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY in .env}
+  S3_REGION: us-east-1
+
+services:
+  itsaplan-postgres:
+    image: postgres:17-alpine
+    container_name: itsaplan-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: itsaplan
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: itsaplan
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U itsaplan -d itsaplan']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # S3-compatible store for attachments (RustFS). Upstream keeps the `minio` names from
+  # the MinIO stack it replaced; the name only matters inside this project.
+  itsaplan-minio:
+    image: rustfs/rustfs:1.0.0
+    container_name: itsaplan-minio
+    restart: unless-stopped
+    user: '0:0'
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID in .env}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY in .env}
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', '-o', '/dev/null', 'http://127.0.0.1:9000/health']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # One-shot: creates the attachments bucket (a PUT on an existing bucket succeeds).
+  itsaplan-minio-init:
+    image: rustfs/rustfs:1.0.0
+    container_name: itsaplan-minio-init
+    restart: 'no'
+    depends_on:
+      itsaplan-minio:
+        condition: service_healthy
+    environment:
+      <<: *s3
+    entrypoint: >
+      /bin/sh -c "
+      curl -fsS -X PUT --aws-sigv4 aws:amz:us-east-1:s3 --user \"$$S3_ACCESS_KEY_ID:$$S3_SECRET_ACCESS_KEY\" http://itsaplan-minio:9000/\"$$S3_BUCKET\" &&
+      echo 'bucket ready: '\"$$S3_BUCKET\"
+      "
+
+  # Applies migrations (after a pg_dump into db-backups), then serves the API.
+  itsaplan-api:
+    image: ghcr.io/croffasia/itsaplan-api:1.1.0
+    container_name: itsaplan-api
+    restart: unless-stopped
+    depends_on:
+      itsaplan-postgres:
+        condition: service_healthy
+      itsaplan-minio-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *s3
+      NODE_ENV: production
+      API_PORT: 3000
+      DATABASE_URL: *db-url
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET in .env}
+      # Changing it makes the stored provider credentials undecryptable.
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?set APP_ENCRYPTION_KEY in .env}
+      API_URL: https://linear-api.jimmydore.fr
+      APP_URL: https://linear.jimmydore.fr
+      # COOKIE_DOMAIN unset: derived from APP_URL (.jimmydore.fr), so the web SSR on
+      # linear.* reads the session the api on linear-api.* sets.
+    volumes:
+      - db-backups:/backups
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3000/']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 180s
+    networks: [default, ravetycoon_default]
+
+  # Webhooks, notifications, agent schedules and runs. No port.
+  itsaplan-worker:
+    image: ghcr.io/croffasia/itsaplan-worker:1.1.0
+    container_name: itsaplan-worker
+    restart: unless-stopped
+    depends_on:
+      itsaplan-postgres:
+        condition: service_healthy
+      itsaplan-api:
+        condition: service_started
+    environment:
+      <<: *s3
+      NODE_ENV: production
+      DATABASE_URL: *db-url
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?set APP_ENCRYPTION_KEY in .env}
+      TELEMETRY_DISABLED: '1'
+
+  # Telegram bot (long polling). Its token lives in the database, set in god mode.
+  # Must stay at one replica.
+  itsaplan-bot:
+    image: ghcr.io/croffasia/itsaplan-bot:1.1.0
+    container_name: itsaplan-bot
+    restart: unless-stopped
+    depends_on:
+      itsaplan-postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: *db-url
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?set APP_ENCRYPTION_KEY in .env}
+
+  # Next.js. Reads API_URL at startup and hands it to the browser.
+  itsaplan-web:
+    image: ghcr.io/croffasia/itsaplan-web:1.1.0
+    container_name: itsaplan-web
+    restart: unless-stopped
+    depends_on:
+      - itsaplan-api
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      HOSTNAME: 0.0.0.0
+      API_URL: https://linear-api.jimmydore.fr
+      # Where web itself reaches the api (it streams avatars and attachments via /media).
+      SERVICE_URL_API: http://itsaplan-api:3000
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3001/login']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [default, ravetycoon_default]
+
+networks:
+  ravetycoon_default:
+    external: true
+
+volumes:
+  postgres-data:
+  minio-data:
+  db-backups:

@@ -1,0 +1,194 @@
+# Déploie It's a Plan (images publiées par upstream) sur Hetzner à chaque push sur main.
+# Secrets : toujours via `env:` et des fichiers envoyés sur l'entrée standard de SSH,
+# jamais ${{ secrets.* }} sur une ligne de commande distante.
+name: Deploy to Hetzner
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-itsaplan
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DEPLOY_HOST: 77.42.23.215
+  APP_URL: https://linear.jimmydore.fr
+  API_URL: https://linear-api.jimmydore.fr
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required secrets
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+          APP_ENCRYPTION_KEY: ${{ secrets.APP_ENCRYPTION_KEY }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+        run: |
+          for name in POSTGRES_PASSWORD BETTER_AUTH_SECRET APP_ENCRYPTION_KEY S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY; do
+            value="${!name:-}"
+            if [ -z "$value" ]; then
+              echo "::error title=$name manquant::Le secret $name est vide ou absent (Settings > Secrets and variables > Actions)."
+              exit 1
+            fi
+            # Écrit entre apostrophes dans .env : antislash et retour à la ligne n'y
+            # survivent pas.
+            case "$value" in
+              *\\* | *$'\n'* | *$'\r'*)
+                echo "::error title=$name invalide::$name ne doit contenir ni antislash ni retour à la ligne."
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Update code on server
+        run: |
+          ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" 'bash -s' <<'EOF'
+          set -euo pipefail
+          REPO=https://github.com/JimmyDore/itsaplan.git
+          # Le nom du dossier est le nom du projet Compose : toujours /root/itsaplan.
+          DIR=/root/itsaplan
+          if [ -d "$DIR/.git" ]; then
+            cd "$DIR"
+            git fetch --prune origin
+            git checkout -B main origin/main
+          else
+            git clone "$REPO" "$DIR"
+            cd "$DIR"
+          fi
+          EOF
+
+      - name: Write app .env
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+          APP_ENCRYPTION_KEY: ${{ secrets.APP_ENCRYPTION_KEY }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+        run: |
+          umask 077
+          f="$RUNNER_TEMP/itsaplan.env"
+          trap 'rm -f "$f"' EXIT
+          q="'"
+          bq="\\'"
+          : > "$f"
+          for name in POSTGRES_PASSWORD BETTER_AUTH_SECRET APP_ENCRYPTION_KEY S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY; do
+            value="${!name}"
+            printf "%s='%s'\n" "$name" "${value//"$q"/"$bq"}" >> "$f"
+          done
+          ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" \
+            'umask 077 && cat > /root/itsaplan/.env && chmod 600 /root/itsaplan/.env' < "$f"
+
+      - name: Deploy on server
+        run: |
+          ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" 'bash -s' <<'EOF'
+          set -euo pipefail
+          cd /root/itsaplan
+          # Images publiées par upstream : rien à construire ici.
+          docker compose pull --quiet
+          # --remove-orphans : un service renommé ne reste pas en double sur le réseau.
+          docker compose up -d --remove-orphans
+          docker image prune -f
+          EOF
+
+      # Première sonde, depuis le serveur : la stack elle-même est saine,
+      # indépendamment de DNS, de Caddy et du certificat. L'api applique ses migrations
+      # avant d'écouter (start_period 180 s), d'où les 60 tentatives.
+      - name: Health check (containers)
+        run: |
+          ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" 'bash -s' <<'EOF'
+          set -uo pipefail
+          CONTAINERS="itsaplan-postgres itsaplan-minio itsaplan-api itsaplan-worker itsaplan-bot itsaplan-web"
+          for i in $(seq 1 60); do
+            ok=1
+            for c in $CONTAINERS; do
+              s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$c" 2>/dev/null || echo missing)
+              [ "$s" = healthy ] || [ "$s" = running ] || { ok=0; echo "Attempt $i: $c is $s"; }
+            done
+            if [ "$ok" = 1 ]; then echo "Containers healthy on attempt $i"; exit 0; fi
+            sleep 5
+          done
+          echo "Containers not healthy after 60 attempts"
+          docker ps -a --filter "name=itsaplan"
+          docker compose -f /root/itsaplan/docker-compose.yml logs --tail 80
+          exit 1
+          EOF
+
+      - name: Configure backups
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -n "$R2_ENDPOINT" ] && [ -n "$R2_ACCESS_KEY_ID" ] && [ -n "$R2_SECRET_ACCESS_KEY" ]; then
+            if [ -z "$SLACK_WEBHOOK_URL" ]; then
+              echo "::warning::SLACK_WEBHOOK_URL absent : les échecs de sauvegarde ne seront pas notifiés."
+            fi
+            umask 077
+            f="$RUNNER_TEMP/itsaplan-backup.env"
+            trap 'rm -f "$f"' EXIT
+            {
+              echo 'RCLONE_CONFIG_R2_TYPE=s3'
+              echo 'RCLONE_CONFIG_R2_PROVIDER=Cloudflare'
+              echo 'RCLONE_CONFIG_R2_REGION=auto'
+              printf 'RCLONE_CONFIG_R2_ENDPOINT=%s\n' "$R2_ENDPOINT"
+              printf 'RCLONE_CONFIG_R2_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'RCLONE_CONFIG_R2_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+              echo 'RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true'
+              printf 'SLACK_WEBHOOK_URL=%s\n' "$SLACK_WEBHOOK_URL"
+            } > "$f"
+            ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" \
+              'umask 077 && cat > /root/.itsaplan-backup.env && chmod 600 /root/.itsaplan-backup.env' < "$f"
+            ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" \
+              'test -x /root/itsaplan/deploy/backup.sh && install -o root -g root -m 644 /root/itsaplan/deploy/cron/itsaplan-backup /etc/cron.d/itsaplan-backup'
+            echo "Backups enabled: /etc/cron.d/itsaplan-backup -> r2:hetzner-backups/itsaplan"
+          else
+            ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" \
+              'rm -f /etc/cron.d/itsaplan-backup /root/.itsaplan-backup.env'
+            echo "R2 secrets absent, backups disabled"
+          fi
+
+  # Seconde sonde, les URL publiques : prouve la chaîne DNS -> Caddy -> app, certificat
+  # compris. Rouge alors que la précédente est verte : chercher du côté du Caddyfile.
+  # L'app n'a pas de /health : web sert /login sans session, l'api répond sur /.
+  health:
+    runs-on: ubuntu-latest
+    needs: deploy
+    steps:
+      - name: Health check (public, HTTPS)
+        run: |
+          for i in $(seq 1 30); do
+            ok=1
+            for url in "$APP_URL/login" "$API_URL/"; do
+              code=$(curl -fsS -o /dev/null -w '%{http_code}' "$url" || true)
+              head=$(curl -fsS -o /dev/null -I -w '%{http_code}' "$url" || true)
+              if [ "$code" != "200" ] || [ "$head" != "200" ]; then
+                ok=0
+                echo "Attempt $i: $url GET='$code' HEAD='$head'"
+              fi
+            done
+            if [ "$ok" = 1 ]; then echo "Health check passed on attempt $i (GET and HEAD)"; exit 0; fi
+            sleep 5
+          done
+          echo "Health check failed after 30 attempts"
+          exit 1

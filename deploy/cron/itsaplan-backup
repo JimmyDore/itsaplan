@@ -1,0 +1,7 @@
+# Sauvegarde nocturne d'itsaplan vers Cloudflare R2 (installé par la CI).
+# 03:00, entre barathon (02:30) et hub (03:30).
+# hub-run (installé par le déploiement du hub) signale chaque run à la tâche
+# itsaplan-backup de hub.jimmydore.fr, qui alerte sur Slack en cas d'échec.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+0 3 * * * root /usr/local/bin/hub-run itsaplan-backup -- /root/itsaplan/deploy/backup.sh >> /var/log/itsaplan-backup.log 2>&1
