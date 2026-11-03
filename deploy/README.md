@@ -18,8 +18,8 @@ Chaque push sur `main` lance `.github/workflows/deploy.yml` :
      `git checkout -B main origin/main`) ;
    - écrit `/root/itsaplan/.env` (mode 600) par stdin SSH ;
    - `docker compose pull`, `docker compose up -d --remove-orphans`, `docker image prune -f` ;
-   - attend que les six conteneurs soient sains, vus depuis le serveur (l'api applique
-     ses migrations avant d'écouter) ;
+   - attend que les six conteneurs soient sains, vus depuis le serveur (`itsaplan-migrate`,
+     ponctuel, a appliqué les migrations avant leur démarrage) ;
    - si les secrets R2 sont là, écrit `/root/.itsaplan-backup.env` et installe
      `/etc/cron.d/itsaplan-backup` ; sinon, supprime les deux.
 2. **health** : attend jusqu'à 150 s que `https://linear.jimmydore.fr/login` et
@@ -30,6 +30,7 @@ Chaque push sur `main` lance `.github/workflows/deploy.yml` :
 |---|---|---|
 | `itsaplan-web` | Next.js, port 3001 | privé + `ravetycoon_default` |
 | `itsaplan-api` | Elysia (Bun), port 3000 | privé + `ravetycoon_default` |
+| `itsaplan-migrate` | ponctuel : dump puis migrations, puis s'arrête | privé |
 | `itsaplan-worker` | webhooks, notifications, agents | privé |
 | `itsaplan-bot` | bot Telegram (une seule instance) | privé |
 | `itsaplan-postgres` | Postgres 17 | privé |
@@ -45,12 +46,13 @@ Pour redéployer sans nouveau commit : onglet Actions, « Deploy to Hetzner »,
 
 ## Mettre à jour l'app
 
-1. Lire le [CHANGELOG](https://github.com/croffasia/itsaplan/blob/main/CHANGELOG.md) et
-   [docs/breaking-changes.md](https://github.com/croffasia/itsaplan/blob/main/docs/breaking-changes.md).
-2. Remplacer la version des quatre images `itsaplan-{api,worker,bot,web}` dans
-   `docker-compose.yml` (les tags sont sans `v` : `1.1.0`).
-3. Pousser. L'api fait un `pg_dump` dans le volume `itsaplan_db-backups` avant de migrer,
-   et refuse de démarrer s'il échoue.
+1. Lire les [notes de version](https://github.com/croffasia/itsaplan/releases), section
+   « Breaking changes » de chaque version sautée.
+2. Remplacer la version des cinq images `itsaplan-*` dans `docker-compose.yml`
+   (`itsaplan-migrate` utilise l'image de l'api ; les tags sont sans `v` : `1.9.0`).
+3. Pousser. `itsaplan-migrate` fait un `pg_dump` dans le volume `itsaplan_db-backups`, puis
+   migre. S'il échoue, `docker compose up` s'arrête là : api, worker et bot ne redémarrent
+   pas sur la nouvelle version.
 
 ## Secrets GitHub Actions
 

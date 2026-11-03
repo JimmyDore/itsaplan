@@ -7,9 +7,9 @@
 #     over ravetycoon_default; postgres and rustfs stay on the project's private network;
 #   - origins and the release are fixed here, secrets come from .env (written by the CI).
 #
-# Upgrade: bump the four ghcr.io/croffasia/itsaplan-*:<version> tags together (api,
-# worker, bot, web), read upstream's CHANGELOG and docs/breaking-changes.md, push. The api
-# dumps the database before it migrates (volume db-backups).
+# Upgrade: read upstream's release notes, bump the five ghcr.io/croffasia/itsaplan-*:<version>
+# tags together (migrate, api, worker, bot, web), push. itsaplan-migrate dumps the database
+# (volume db-backups) before it migrates.
 name: itsaplan
 
 x-db-url: &db-url postgres://itsaplan:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@itsaplan-postgres:5432/itsaplan
@@ -73,14 +73,32 @@ services:
       echo 'bucket ready: '\"$$S3_BUCKET\"
       "
 
-  # Applies migrations (after a pg_dump into db-backups), then serves the API.
-  itsaplan-api:
-    image: ghcr.io/croffasia/itsaplan-api:1.1.0
-    container_name: itsaplan-api
-    restart: unless-stopped
+  # One-shot: dumps the database into db-backups and applies the migrations, then exits.
+  # api, worker and bot start only after it succeeds, so none runs against an old schema.
+  itsaplan-migrate:
+    image: ghcr.io/croffasia/itsaplan-api:1.9.0
+    container_name: itsaplan-migrate
+    restart: 'no'
+    command: ['bun', 'run', 'packages/db/src/migrate.ts']
     depends_on:
       itsaplan-postgres:
         condition: service_healthy
+    environment:
+      DATABASE_URL: *db-url
+    volumes:
+      - db-backups:/backups
+
+  # Serves the API. The image's own CMD migrates first; here itsaplan-migrate has done that.
+  itsaplan-api:
+    image: ghcr.io/croffasia/itsaplan-api:1.9.0
+    container_name: itsaplan-api
+    restart: unless-stopped
+    command: ['bun', 'run', 'apps/api/src/index.ts']
+    depends_on:
+      itsaplan-postgres:
+        condition: service_healthy
+      itsaplan-migrate:
+        condition: service_completed_successfully
       itsaplan-minio-init:
         condition: service_completed_successfully
     environment:
@@ -95,24 +113,24 @@ services:
       APP_URL: https://linear.jimmydore.fr
       # COOKIE_DOMAIN unset: derived from APP_URL (.jimmydore.fr), so the web SSR on
       # linear.* reads the session the api on linear-api.* sets.
-    volumes:
-      - db-backups:/backups
     healthcheck:
       test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3000/']
       interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 180s
+      start_period: 30s
     networks: [default, ravetycoon_default]
 
   # Webhooks, notifications, agent schedules and runs. No port.
   itsaplan-worker:
-    image: ghcr.io/croffasia/itsaplan-worker:1.1.0
+    image: ghcr.io/croffasia/itsaplan-worker:1.9.0
     container_name: itsaplan-worker
     restart: unless-stopped
     depends_on:
       itsaplan-postgres:
         condition: service_healthy
+      itsaplan-migrate:
+        condition: service_completed_successfully
       itsaplan-api:
         condition: service_started
     environment:
@@ -125,12 +143,14 @@ services:
   # Telegram bot (long polling). Its token lives in the database, set in god mode.
   # Must stay at one replica.
   itsaplan-bot:
-    image: ghcr.io/croffasia/itsaplan-bot:1.1.0
+    image: ghcr.io/croffasia/itsaplan-bot:1.9.0
     container_name: itsaplan-bot
     restart: unless-stopped
     depends_on:
       itsaplan-postgres:
         condition: service_healthy
+      itsaplan-migrate:
+        condition: service_completed_successfully
     environment:
       NODE_ENV: production
       DATABASE_URL: *db-url
@@ -138,7 +158,7 @@ services:
 
   # Next.js. Reads API_URL at startup and hands it to the browser.
   itsaplan-web:
-    image: ghcr.io/croffasia/itsaplan-web:1.1.0
+    image: ghcr.io/croffasia/itsaplan-web:1.9.0
     container_name: itsaplan-web
     restart: unless-stopped
     depends_on:

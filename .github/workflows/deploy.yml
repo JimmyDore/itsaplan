@@ -111,8 +111,8 @@ jobs:
           EOF
 
       # Première sonde, depuis le serveur : la stack elle-même est saine,
-      # indépendamment de DNS, de Caddy et du certificat. L'api applique ses migrations
-      # avant d'écouter (start_period 180 s), d'où les 60 tentatives.
+      # indépendamment de DNS, de Caddy et du certificat. `docker compose up` a déjà attendu
+      # itsaplan-migrate, un échec de migration s'arrête donc à l'étape précédente.
       - name: Health check (containers)
         run: |
           ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" 'bash -s' <<'EOF'
