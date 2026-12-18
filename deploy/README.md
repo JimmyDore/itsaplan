@@ -40,8 +40,8 @@ Chaque push sur `main` lance `.github/workflows/deploy.yml` :
 | `itsaplan-postgres` | Postgres 17 | privé |
 | `itsaplan-minio` | RustFS, pièces jointes (S3) | privé |
 
-Aucun port n'est publié sur l'hôte. Le Caddy partagé (dépôt RaveTycoon, `deploy/Caddyfile`,
-réseau `edge`) envoie `linear.jimmydore.fr` vers `itsaplan-web:3001` et `linear-api.jimmydore.fr` vers
+Aucun port n'est publié sur l'hôte. Le Caddy public (stack edge de vps-infra, route dans
+`deploy/site.caddy`, réseau `edge`) envoie `linear.jimmydore.fr` vers `itsaplan-web:3001` et `linear-api.jimmydore.fr` vers
 `itsaplan-api:3000`. Le cookie de session est posé sur `.jimmydore.fr` (dérivé d'`APP_URL`)
 pour que le web lise la session posée par l'api.
 
@@ -84,7 +84,7 @@ pas ici.
 - `/root/itsaplan/.env` : secrets de l'app (réécrit à chaque déploiement).
 - Volumes Docker `itsaplan_postgres-data`, `itsaplan_minio-data`, `itsaplan_db-backups`.
 - `/root/.itsaplan-backup.env` et `/etc/cron.d/itsaplan-backup` (sauvegardes).
-- Le bloc Caddy dans RaveTycoon.
+- La route Caddy : `deploy/site.caddy` ici, installée par le déploiement dans `/root/edge/conf/sites/`.
 
 ## Sauvegardes
 
