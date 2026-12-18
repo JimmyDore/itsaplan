@@ -1,15 +1,21 @@
 # It's a Plan (https://github.com/croffasia/itsaplan) on Hetzner, from the published images.
 #
 # Adapted from upstream's docker-compose.yml for the shared box:
-#   - every service is prefixed itsaplan-*: on ravetycoon_default, `api` and `web` already
-#     point at RaveTycoon (new-project-hetzner gotchas #1);
-#   - no host ports: Caddy (RaveTycoon) reaches itsaplan-web:3001 and itsaplan-api:3000
-#     over ravetycoon_default; postgres and rustfs stay on the project's private network;
-#   - origins and the release are fixed here, secrets come from .env (written by the CI).
+#   - every service is prefixed itsaplan-*: Caddy resolves containers by name on the shared
+#     `edge` network, where generic names collide (new-project-hetzner gotchas #1);
+#   - no host ports: Caddy reaches itsaplan-web:3001 and itsaplan-api:3000 over `edge`;
+#     postgres, rustfs, worker and bot stay on the project's private network (default);
+#   - origins and the release are fixed here, secrets come from .env (sent by the CI to
+#     the server's deploy-project script, which writes it).
+#
+# Every image is pinned tag@digest: the server (deploy-project, IMAGES=pull) refuses an image
+# without a digest, so what runs is exactly what this commit on main names, even if a tag
+# moves upstream. Registries are public: the server pulls anonymously.
 #
 # Upgrade: read upstream's release notes, bump the five ghcr.io/croffasia/itsaplan-*:<version>
-# tags together (migrate, api, worker, bot, web), push. itsaplan-migrate dumps the database
-# (volume db-backups) before it migrates.
+# refs together (migrate, api, worker, bot, web), with their digests:
+#   docker buildx imagetools inspect ghcr.io/croffasia/itsaplan-api:<version> --format '{{.Manifest.Digest}}'
+# then push. itsaplan-migrate dumps the database (volume db-backups) before it migrates.
 name: itsaplan
 
 x-db-url: &db-url postgres://itsaplan:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@itsaplan-postgres:5432/itsaplan
@@ -23,7 +29,7 @@ x-s3: &s3
 
 services:
   itsaplan-postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
     container_name: itsaplan-postgres
     restart: unless-stopped
     environment:
@@ -41,7 +47,7 @@ services:
   # S3-compatible store for attachments (RustFS). Upstream keeps the `minio` names from
   # the MinIO stack it replaced; the name only matters inside this project.
   itsaplan-minio:
-    image: rustfs/rustfs:1.0.0
+    image: rustfs/rustfs:1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87cf2fc31842e58f4d1ff
     container_name: itsaplan-minio
     restart: unless-stopped
     user: '0:0'
@@ -59,7 +65,7 @@ services:
 
   # One-shot: creates the attachments bucket (a PUT on an existing bucket succeeds).
   itsaplan-minio-init:
-    image: rustfs/rustfs:1.0.0
+    image: rustfs/rustfs:1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87cf2fc31842e58f4d1ff
     container_name: itsaplan-minio-init
     restart: 'no'
     depends_on:
@@ -76,7 +82,7 @@ services:
   # One-shot: dumps the database into db-backups and applies the migrations, then exits.
   # api, worker and bot start only after it succeeds, so none runs against an old schema.
   itsaplan-migrate:
-    image: ghcr.io/croffasia/itsaplan-api:1.9.0
+    image: ghcr.io/croffasia/itsaplan-api:1.9.0@sha256:f10e2a7d3394a77e2457405dfc2c88a1868d3d3e60134a7bb8d8f08426011b68
     container_name: itsaplan-migrate
     restart: 'no'
     command: ['bun', 'run', 'packages/db/src/migrate.ts']
@@ -90,7 +96,7 @@ services:
 
   # Serves the API. The image's own CMD migrates first; here itsaplan-migrate has done that.
   itsaplan-api:
-    image: ghcr.io/croffasia/itsaplan-api:1.9.0
+    image: ghcr.io/croffasia/itsaplan-api:1.9.0@sha256:f10e2a7d3394a77e2457405dfc2c88a1868d3d3e60134a7bb8d8f08426011b68
     container_name: itsaplan-api
     restart: unless-stopped
     command: ['bun', 'run', 'apps/api/src/index.ts']
@@ -119,11 +125,11 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
-    networks: [default, ravetycoon_default]
+    networks: [default, edge]
 
   # Webhooks, notifications, agent schedules and runs. No port.
   itsaplan-worker:
-    image: ghcr.io/croffasia/itsaplan-worker:1.9.0
+    image: ghcr.io/croffasia/itsaplan-worker:1.9.0@sha256:f01d221754a1380e71933183395015958db4d1b99d4cea2047c2a07e2faa58a9
     container_name: itsaplan-worker
     restart: unless-stopped
     depends_on:
@@ -143,7 +149,7 @@ services:
   # Telegram bot (long polling). Its token lives in the database, set in god mode.
   # Must stay at one replica.
   itsaplan-bot:
-    image: ghcr.io/croffasia/itsaplan-bot:1.9.0
+    image: ghcr.io/croffasia/itsaplan-bot:1.9.0@sha256:8daf4e80f4649fbe669f1b341412271211f7166befa207c4b3765b77b070dc39
     container_name: itsaplan-bot
     restart: unless-stopped
     depends_on:
@@ -158,7 +164,7 @@ services:
 
   # Next.js. Reads API_URL at startup and hands it to the browser.
   itsaplan-web:
-    image: ghcr.io/croffasia/itsaplan-web:1.9.0
+    image: ghcr.io/croffasia/itsaplan-web:1.9.0@sha256:6d2b2cc668bd4f3d05d79fc5b8732b1299c0183b3837dcecf62254a3f1038978
     container_name: itsaplan-web
     restart: unless-stopped
     depends_on:
@@ -176,10 +182,11 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
-    networks: [default, ravetycoon_default]
+    networks: [default, edge]
 
 networks:
-  ravetycoon_default:
+  default:
+  edge:
     external: true
 
 volumes:

@@ -13,31 +13,35 @@ Chaque push sur `main` lance `.github/workflows/deploy.yml` :
 
 1. **deploy** :
    - vérifie que les cinq secrets de l'app sont présents, sans antislash ni retour à la ligne ;
-   - se connecte en SSH à `root@77.42.23.215` avec la clé `DEPLOY_SSH_KEY` ;
-   - clone le dépôt public en HTTPS dans `/root/itsaplan` (ou `git fetch` +
-     `git checkout -B main origin/main`) ;
-   - écrit `/root/itsaplan/.env` (mode 600) par stdin SSH ;
-   - `docker compose pull`, `docker compose up -d --remove-orphans`, `docker image prune -f` ;
-   - attend que les six conteneurs soient sains, vus depuis le serveur (`itsaplan-migrate`,
-     ponctuel, a appliqué les migrations avant leur démarrage) ;
-   - si les secrets R2 sont là, écrit `/root/.itsaplan-backup.env` et installe
-     `/etc/cron.d/itsaplan-backup` ; sinon, supprime les deux.
+   - rejoint le tailnet (nœud éphémère `tag:ci`) et se connecte en `deploy@100.102.104.76`
+     avec la clé `DEPLOY_SSH_KEY`, qui porte une commande forcée : le serveur lance
+     `deploy-project itsaplan` (source : dépôt `vps-infra`, `edge/deploy-project`, conf
+     `edge/projects/itsaplan.conf`), et la CI ne fait qu'envoyer le SHA et un bundle de
+     secrets sur stdin ;
+   - le serveur vérifie que le SHA est sur `main`, fait le checkout dans `/root/itsaplan`,
+     écrit `/root/itsaplan/.env` (600) ;
+   - il refuse toute image du compose qui n'est pas épinglée `tag@sha256:…`, puis
+     `docker compose pull` et `docker compose up -d --no-build --remove-orphans` ;
+   - il vérifie que `itsaplan-minio-init` et `itsaplan-migrate` ont tourné pendant ce
+     déploiement et sont sortis en 0, puis attend que les six conteneurs soient sains ;
+   - si les secrets R2 sont là, il écrit `/root/.itsaplan-backup.env` et installe
+     `/etc/cron.d/itsaplan-backup` ; sinon, il supprime les deux.
 2. **health** : attend jusqu'à 150 s que `https://linear.jimmydore.fr/login` et
    `https://linear-api.jimmydore.fr/` répondent 200 en GET et en HEAD. L'app n'a pas de
    route `/health`.
 
 | Conteneur | Rôle | Réseaux |
 |---|---|---|
-| `itsaplan-web` | Next.js, port 3001 | privé + `ravetycoon_default` |
-| `itsaplan-api` | Elysia (Bun), port 3000 | privé + `ravetycoon_default` |
+| `itsaplan-web` | Next.js, port 3001 | privé + `edge` |
+| `itsaplan-api` | Elysia (Bun), port 3000 | privé + `edge` |
 | `itsaplan-migrate` | ponctuel : dump puis migrations, puis s'arrête | privé |
 | `itsaplan-worker` | webhooks, notifications, agents | privé |
 | `itsaplan-bot` | bot Telegram (une seule instance) | privé |
 | `itsaplan-postgres` | Postgres 17 | privé |
 | `itsaplan-minio` | RustFS, pièces jointes (S3) | privé |
 
-Aucun port n'est publié sur l'hôte. Le Caddy partagé (dépôt RaveTycoon, `deploy/Caddyfile`)
-envoie `linear.jimmydore.fr` vers `itsaplan-web:3001` et `linear-api.jimmydore.fr` vers
+Aucun port n'est publié sur l'hôte. Le Caddy partagé (dépôt RaveTycoon, `deploy/Caddyfile`,
+réseau `edge`) envoie `linear.jimmydore.fr` vers `itsaplan-web:3001` et `linear-api.jimmydore.fr` vers
 `itsaplan-api:3000`. Le cookie de session est posé sur `.jimmydore.fr` (dérivé d'`APP_URL`)
 pour que le web lise la session posée par l'api.
 
@@ -48,8 +52,12 @@ Pour redéployer sans nouveau commit : onglet Actions, « Deploy to Hetzner »,
 
 1. Lire les [notes de version](https://github.com/croffasia/itsaplan/releases), section
    « Breaking changes » de chaque version sautée.
-2. Remplacer la version des cinq images `itsaplan-*` dans `docker-compose.yml`
-   (`itsaplan-migrate` utilise l'image de l'api ; les tags sont sans `v` : `1.9.0`).
+2. Remplacer la version **et le digest** des cinq images `itsaplan-*` dans
+   `docker-compose.yml` (`itsaplan-migrate` utilise l'image de l'api ; les tags sont sans
+   `v` : `1.9.0`). Le serveur refuse une image sans digest. Pour le lire :
+   `docker buildx imagetools inspect ghcr.io/croffasia/itsaplan-api:<version> --format '{{.Manifest.Digest}}'`.
+   Même chose pour `postgres:17-alpine` et `rustfs/rustfs`, qui ne bougent que si on change
+   leur digest.
 3. Pousser. `itsaplan-migrate` fait un `pg_dump` dans le volume `itsaplan_db-backups`, puis
    migre. S'il échoue, `docker compose up` s'arrête là : api, worker et bot ne redémarrent
    pas sur la nouvelle version.
@@ -58,8 +66,9 @@ Pour redéployer sans nouveau commit : onglet Actions, « Deploy to Hetzner »,
 
 | Secret | Contenu |
 |---|---|
-| `DEPLOY_SSH_KEY` | clé privée `~/.ssh/deploy_itsaplan` (commentaire `github-actions-itsaplan`) |
-| `DEPLOY_KNOWN_HOSTS` | `ssh-keyscan 77.42.23.215` |
+| `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET` | client OAuth Tailscale (`tag:ci`), partagé avec les autres projets |
+| `DEPLOY_SSH_KEY` | clé forcée `ci-itsaplan` de `deploy@hetzner` (générée pour la CI, pas de copie locale) |
+| `DEPLOY_KNOWN_HOSTS` | `100.102.104.76 ssh-ed25519 …` (clé d'hôte de hetzner sur le tailnet) |
 | `POSTGRES_PASSWORD`, `BETTER_AUTH_SECRET`, `APP_ENCRYPTION_KEY`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | générés, copiés du trousseau macOS |
 | `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `SLACK_WEBHOOK_URL` | sauvegardes, repris des autres projets |
 

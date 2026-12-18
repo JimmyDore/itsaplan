@@ -16,7 +16,6 @@ permissions:
   contents: read
 
 env:
-  DEPLOY_HOST: 77.42.23.215
   APP_URL: https://linear.jimmydore.fr
   API_URL: https://linear-api.jimmydore.fr
 
@@ -48,106 +47,60 @@ jobs:
             esac
           done
 
-      - name: Configure SSH
+      # Le runner rejoint le tailnet comme nœud éphémère tag:ci, qui n'a accès
+      # qu'au port 22 des serveurs. La clé de deploy@hetzner porte une commande
+      # forcée : le serveur va chercher lui-même ce SHA, vérifie qu'il est sur
+      # main, écrit les secrets reçus sur stdin, tire les images épinglées par
+      # digest dans docker-compose.yml (aucune image ne vient de la CI), lance
+      # `compose up` (migrate et minio-init compris, vérifiés sortis en 0), attend
+      # la santé des 6 conteneurs et installe le cron de sauvegarde
+      # (vps-infra/edge/deploy-project, conf IMAGES=pull).
+      - uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: 100.102.104.76
+
+      # Secrets : un bundle texte sur stdin, jamais sur la ligne de commande.
+      # Section app.env -> /root/itsaplan/.env, backup.env -> /root/.itsaplan-backup.env
+      # et cron. Le serveur refuse toute ligne qui n'est pas NOM=valeur.
+      - name: Deploy on server
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-        run: |
-          umask 077
-          mkdir -p ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
-
-      - name: Update code on server
-        run: |
-          ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" 'bash -s' <<'EOF'
-          set -euo pipefail
-          REPO=https://github.com/JimmyDore/itsaplan.git
-          # Le nom du dossier est le nom du projet Compose : toujours /root/itsaplan.
-          DIR=/root/itsaplan
-          if [ -d "$DIR/.git" ]; then
-            cd "$DIR"
-            git fetch --prune origin
-            git checkout -B main origin/main
-          else
-            git clone "$REPO" "$DIR"
-            cd "$DIR"
-          fi
-          EOF
-
-      - name: Write app .env
-        env:
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
           BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
           APP_ENCRYPTION_KEY: ${{ secrets.APP_ENCRYPTION_KEY }}
           S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
           S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
-        run: |
-          umask 077
-          f="$RUNNER_TEMP/itsaplan.env"
-          trap 'rm -f "$f"' EXIT
-          q="'"
-          bq="\\'"
-          : > "$f"
-          for name in POSTGRES_PASSWORD BETTER_AUTH_SECRET APP_ENCRYPTION_KEY S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY; do
-            value="${!name}"
-            printf "%s='%s'\n" "$name" "${value//"$q"/"$bq"}" >> "$f"
-          done
-          ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" \
-            'umask 077 && cat > /root/itsaplan/.env && chmod 600 /root/itsaplan/.env' < "$f"
-
-      - name: Deploy on server
-        run: |
-          ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" 'bash -s' <<'EOF'
-          set -euo pipefail
-          cd /root/itsaplan
-          # Images publiées par upstream : rien à construire ici.
-          docker compose pull --quiet
-          # --remove-orphans : un service renommé ne reste pas en double sur le réseau.
-          docker compose up -d --remove-orphans
-          docker image prune -f
-          EOF
-
-      # Première sonde, depuis le serveur : la stack elle-même est saine,
-      # indépendamment de DNS, de Caddy et du certificat. `docker compose up` a déjà attendu
-      # itsaplan-migrate, un échec de migration s'arrête donc à l'étape précédente.
-      - name: Health check (containers)
-        run: |
-          ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" 'bash -s' <<'EOF'
-          set -uo pipefail
-          CONTAINERS="itsaplan-postgres itsaplan-minio itsaplan-api itsaplan-worker itsaplan-bot itsaplan-web"
-          for i in $(seq 1 60); do
-            ok=1
-            for c in $CONTAINERS; do
-              s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$c" 2>/dev/null || echo missing)
-              [ "$s" = healthy ] || [ "$s" = running ] || { ok=0; echo "Attempt $i: $c is $s"; }
-            done
-            if [ "$ok" = 1 ]; then echo "Containers healthy on attempt $i"; exit 0; fi
-            sleep 5
-          done
-          echo "Containers not healthy after 60 attempts"
-          docker ps -a --filter "name=itsaplan"
-          docker compose -f /root/itsaplan/docker-compose.yml logs --tail 80
-          exit 1
-          EOF
-
-      - name: Configure backups
-        env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/deploy_key"; kh="$RUNNER_TEMP/known_hosts"; b="$RUNNER_TEMP/bundle"
+          trap 'rm -f "$key" "$b"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$kh"
+          r2=0
           if [ -n "$R2_ENDPOINT" ] && [ -n "$R2_ACCESS_KEY_ID" ] && [ -n "$R2_SECRET_ACCESS_KEY" ]; then
-            if [ -z "$SLACK_WEBHOOK_URL" ]; then
-              echo "::warning::SLACK_WEBHOOK_URL absent : les échecs de sauvegarde ne seront pas notifiés."
-            fi
-            umask 077
-            f="$RUNNER_TEMP/itsaplan-backup.env"
-            trap 'rm -f "$f"' EXIT
-            {
+            r2=1
+            [ -n "$SLACK_WEBHOOK_URL" ] || echo "::warning::SLACK_WEBHOOK_URL absent : les échecs de sauvegarde ne seront pas notifiés."
+          else
+            echo "R2 secrets absent : le serveur désactive les sauvegardes"
+          fi
+          q="'"; bq="\\'"
+          {
+            echo '--- app.env'
+            for name in POSTGRES_PASSWORD BETTER_AUTH_SECRET APP_ENCRYPTION_KEY S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY; do
+              value="${!name}"
+              printf "%s='%s'\n" "$name" "${value//"$q"/"$bq"}"
+            done
+            if [ "$r2" = 1 ]; then
+              echo '--- backup.env'
               echo 'RCLONE_CONFIG_R2_TYPE=s3'
               echo 'RCLONE_CONFIG_R2_PROVIDER=Cloudflare'
               echo 'RCLONE_CONFIG_R2_REGION=auto'
@@ -156,17 +109,11 @@ jobs:
               printf 'RCLONE_CONFIG_R2_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
               echo 'RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true'
               printf 'SLACK_WEBHOOK_URL=%s\n' "$SLACK_WEBHOOK_URL"
-            } > "$f"
-            ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" \
-              'umask 077 && cat > /root/.itsaplan-backup.env && chmod 600 /root/.itsaplan-backup.env' < "$f"
-            ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" \
-              'test -x /root/itsaplan/deploy/backup.sh && install -o root -g root -m 644 /root/itsaplan/deploy/cron/itsaplan-backup /etc/cron.d/itsaplan-backup'
-            echo "Backups enabled: /etc/cron.d/itsaplan-backup -> r2:hetzner-backups/itsaplan"
-          else
-            ssh -i ~/.ssh/id_ed25519 "root@$DEPLOY_HOST" \
-              'rm -f /etc/cron.d/itsaplan-backup /root/.itsaplan-backup.env'
-            echo "R2 secrets absent, backups disabled"
-          fi
+            fi
+          } > "$b"
+          ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$kh" \
+            deploy@100.102.104.76 "$GITHUB_SHA" < "$b"
 
   # Seconde sonde, les URL publiques : prouve la chaîne DNS -> Caddy -> app, certificat
   # compris. Rouge alors que la précédente est verte : chercher du côté du Caddyfile.
